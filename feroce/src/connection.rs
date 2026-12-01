@@ -55,6 +55,7 @@ impl Qp {
     }
 }
 
+#[derive(Debug)]
 pub enum CmEvent {
     // the application must create a QP and call set_local_info
     NewConnection {
@@ -68,6 +69,27 @@ pub enum CmEvent {
         local_qpn: u32,
         remote_qpn: u32,
     },
+    // the peer answered our OpenQp: finish the local QP with this remote info
+    Opened {
+        peer_ip: IpAddr,
+        local_qpn: u32,
+        remote_info: QpConnectionInfo,
+    },
+    OpenRefused {
+        local_qpn: u32,
+        why: String,
+    },
+}
+
+// an OpenQp we sent and have not been answered yet
+struct Opening {
+    msg: QpMessage,
+    dest: SocketAddr,
+    local_info: QpConnectionInfo,
+    want_qpn: u32,
+    next_try: Instant,
+    tries_left: u8,
+    every: Duration,
 }
 
 // a peer answers a request by echoing our QPN and IP in the remote fields
@@ -104,6 +126,7 @@ pub struct ConnectionManager {
     socket: UdpSocket,
     pending: HashMap<(IpAddr, u32), Pending>,
     qps: HashMap<u32, Qp>,
+    opening: HashMap<u32, Opening>,
     // events that arrived while a blocking wait held the socket
     queued: VecDeque<CmEvent>,
 }
@@ -116,6 +139,7 @@ impl ConnectionManager {
             socket,
             pending: HashMap::new(),
             qps: HashMap::new(),
+            opening: HashMap::new(),
             queued: VecDeque::new(),
         })
     }
@@ -164,13 +188,16 @@ impl ConnectionManager {
         };
 
         if msg.flags.ack_valid() {
-            return match want {
-                Some(expect) if expect.mine(&msg, from.ip()) => Ok(Pumped::Reply(msg)),
-                _ => {
-                    debug!("Discarding a reply nobody is waiting for, from {from}: {msg}");
-                    Ok(Pumped::Idle)
-                }
-            };
+            if let Some(expect) = want
+                && expect.mine(&msg, from.ip())
+            {
+                return Ok(Pumped::Reply(msg));
+            }
+            if let Some(event) = self.answer_open(&msg, from)? {
+                return Ok(Pumped::Event(event));
+            }
+            debug!("Discarding a reply nobody is waiting for, from {from}: {msg}");
+            return Ok(Pumped::Idle);
         }
 
         let request = match msg.flags.request_type() {
@@ -205,6 +232,9 @@ impl ConnectionManager {
     pub fn process_next(&mut self) -> Result<CmEvent, FeroceError> {
         loop {
             if let Some(event) = self.queued.pop_front() {
+                return Ok(event);
+            }
+            if let Some(event) = self.drive_opens() {
                 return Ok(event);
             }
             if let Pumped::Event(event) = self.pump(None)? {
@@ -510,15 +540,16 @@ impl ConnectionManager {
         Ok(())
     }
 
-    pub fn connect(
+    // send an OpenQp and return; the ack arrives as CmEvent::Opened
+    pub fn request_open(
         &mut self,
         remote_addr: SocketAddr,
         local_info: &QpConnectionInfo,
         remote_qpn: u32,
-        request_timeout: Duration,
+        every: Duration,
         max_retries: u8,
-    ) -> Result<QpConnectionInfo, FeroceError> {
-        let open_qp_message = QpMessage {
+    ) -> Result<(), FeroceError> {
+        let msg = QpMessage {
             flags: QpFlags::new(RequestType::OpenQp, AckType::Null, false),
             loc_qpn: local_info.qp_num,
             loc_psn: local_info.psn,
@@ -530,20 +561,59 @@ impl ConnectionManager {
             ..Default::default()
         };
 
+        // drive_opens only runs between reads, so a read must not outlast the retry
+        if self.socket.read_timeout()?.is_none_or(|t| t > every) {
+            self.socket.set_read_timeout(Some(every))?;
+        }
+
         info!(
             "Sending OpenQP to {}, local QPN={}, requested remote QPN={}",
             remote_addr, local_info.qp_num, remote_qpn
         );
+        if let Err(e) = self.socket.send_to(&msg.pack(), remote_addr) {
+            warn!("Sending OpenQp to {remote_addr} failed: {e}");
+        }
 
-        let expect = Expect::new(RequestType::OpenQp, remote_addr.ip(), local_info);
-        let reply = self.request(
-            &open_qp_message,
-            remote_addr,
-            &expect,
-            request_timeout,
-            max_retries,
-        )?;
+        self.opening.insert(
+            local_info.qp_num,
+            Opening {
+                msg,
+                dest: remote_addr,
+                local_info: *local_info,
+                want_qpn: remote_qpn,
+                next_try: Instant::now() + every,
+                tries_left: max_retries,
+                every,
+            },
+        );
+        Ok(())
+    }
 
+    fn answer_open(
+        &mut self,
+        reply: &QpMessage,
+        from: SocketAddr,
+    ) -> Result<Option<CmEvent>, FeroceError> {
+        let local_qpn = reply.rem_qpn;
+        let Some(open) = self.opening.get(&local_qpn) else {
+            return Ok(None);
+        };
+        if from.ip() != open.dest.ip() || reply.rem_ip != ipv4_from_gid(&open.local_info.gid) {
+            return Ok(None);
+        }
+
+        let why = match reply.flags.ack_type() {
+            Ok(AckType::Ack) if reply.flags.request_type() == Ok(RequestType::OpenQp) => None,
+            Ok(AckType::NoQp) => Some("the peer has no QP resources available".to_string()),
+            Ok(AckType::AckError) => Some("the peer replied with an error ack".to_string()),
+            _ => return Ok(None),
+        };
+        if let Some(why) = why {
+            self.opening.remove(&local_qpn);
+            return Ok(Some(CmEvent::OpenRefused { local_qpn, why }));
+        }
+
+        let open = self.opening.remove(&local_qpn).expect("just borrowed");
         let remote_info = QpConnectionInfo {
             qp_num: reply.loc_qpn,
             psn: reply.loc_psn,
@@ -551,32 +621,66 @@ impl ConnectionManager {
             addr: reply.loc_base_addr,
             gid: gid_from_ipv4(reply.loc_ip),
         };
-
-        self.qps.insert(
-            local_info.qp_num,
-            Qp::new(remote_addr, *local_info, remote_info),
-        );
-
+        self.qps
+            .insert(local_qpn, Qp::new(open.dest, open.local_info, remote_info));
         info!(
             "Local QP {} connected to remote QP {}",
-            local_info.qp_num, remote_info.qp_num
+            local_qpn, remote_info.qp_num
         );
 
-        // the peer already counts the QP as open, so close it before failing
-        if remote_qpn != 0 && remote_info.qp_num != remote_qpn {
-            if let Err(e) = self.close_qp(local_info.qp_num, request_timeout, max_retries) {
+        // the peer already counts the QP as open, so close it before refusing
+        if open.want_qpn != 0 && remote_info.qp_num != open.want_qpn {
+            let why = format!(
+                "requested remote QP {} but peer gave QP {}",
+                open.want_qpn, remote_info.qp_num
+            );
+            if let Err(e) = self.close_qp(local_qpn, open.every, open.tries_left.max(1)) {
                 warn!(
                     "Failed to close unrequested remote QP {}: {e}",
                     remote_info.qp_num
                 );
             }
-            return Err(FeroceError::Protocol(format!(
-                "requested remote QP {} but peer gave QP {}",
-                remote_qpn, remote_info.qp_num
-            )));
+            return Ok(Some(CmEvent::OpenRefused { local_qpn, why }));
         }
 
-        Ok(remote_info)
+        Ok(Some(CmEvent::Opened {
+            peer_ip: open.dest.ip(),
+            local_qpn,
+            remote_info,
+        }))
+    }
+
+    // resend an OpenQp whose answer is overdue, and give up once the retries run out
+    fn drive_opens(&mut self) -> Option<CmEvent> {
+        let now = Instant::now();
+        let due: Vec<u32> = self
+            .opening
+            .iter()
+            .filter(|(_, open)| open.next_try <= now)
+            .map(|(qpn, _)| *qpn)
+            .collect();
+
+        for local_qpn in due {
+            let open = self.opening.get_mut(&local_qpn).expect("just listed");
+            if open.tries_left == 0 {
+                self.opening.remove(&local_qpn);
+                return Some(CmEvent::OpenRefused {
+                    local_qpn,
+                    why: "no ack for OpenQp".to_string(),
+                });
+            }
+            open.tries_left -= 1;
+            open.next_try = now + open.every;
+            warn!(
+                "No ack for OpenQp on local QPN {local_qpn}, {} retries left",
+                open.tries_left
+            );
+            let (msg, dest) = (open.msg, open.dest);
+            if let Err(e) = self.socket.send_to(&msg.pack(), dest) {
+                warn!("Resending OpenQp to {dest} failed: {e}");
+            }
+        }
+        None
     }
 
     pub fn close_qp(
@@ -856,6 +960,17 @@ mod test {
         );
     }
 
+    // process_next hands back the socket on a read timeout, so a test loops
+    fn next_event(cm: &mut ConnectionManager) -> CmEvent {
+        loop {
+            match cm.process_next() {
+                Ok(event) => return event,
+                Err(FeroceError::Timeout) => continue,
+                Err(e) => panic!("{e}"),
+            }
+        }
+    }
+
     #[test]
     fn connect_timeout() {
         let (sender_info, _) = make_test_infos();
@@ -867,9 +982,15 @@ mod test {
         let mut cm = ConnectionManager::new("127.0.0.1".parse().unwrap(), 0).unwrap();
         let dead_addr = SocketAddr::new("127.0.0.1".parse().unwrap(), dead_port);
 
-        let res = cm.connect(dead_addr, &sender_info, 0, Duration::from_millis(50), 1);
+        cm.request_open(dead_addr, &sender_info, 0, Duration::from_millis(50), 1)
+            .unwrap();
+        let event = next_event(&mut cm);
 
-        assert!(res.is_err(), "expected connect to fail, got {:?}", res);
+        assert!(
+            matches!(event, CmEvent::OpenRefused { .. }),
+            "expected the open to be refused, got {:?}",
+            event
+        );
         assert!(
             cm.qps.is_empty(),
             "no QP should be registered after a failed connect, found {} entries",
@@ -903,13 +1024,16 @@ mod test {
         });
 
         let mut cm = ConnectionManager::new("127.0.0.1".parse().unwrap(), 0).unwrap();
-        let res = cm.connect(peer_addr, &sender_info, 256, Duration::from_millis(500), 2);
+        cm.set_read_timeout(Duration::from_millis(50)).unwrap();
+        cm.request_open(peer_addr, &sender_info, 256, Duration::from_millis(500), 2)
+            .unwrap();
+        let event = next_event(&mut cm);
         peer_handle.join().unwrap();
 
         assert!(
-            matches!(res, Err(FeroceError::Protocol(_))),
+            matches!(event, CmEvent::OpenRefused { .. }),
             "got {:?}",
-            res
+            event
         );
         assert!(cm.qps.is_empty());
     }
@@ -971,16 +1095,13 @@ mod test {
         assert_eq!(qp_msg.rem_base_addr, sender_info.addr);
         assert_eq!(qp_msg.rem_ip, ipv4_from_gid(&sender_info.gid));
 
-        let qp_state = cm.qps.get(&receiver_info.qp_num);
-        assert!(qp_state.is_some());
-
-        if let Some(active_qp) = qp_state {
-            assert!(!active_qp.closing);
-            validate_qp_connection_info(&active_qp.local_info, &receiver_info);
-            validate_qp_connection_info(&active_qp.remote_info, &sender_info);
-        } else {
-            panic!("expected ActiveQp")
-        }
+        let qp = cm
+            .qps
+            .get(&receiver_info.qp_num)
+            .expect("QP should be open");
+        assert!(!qp.closing);
+        validate_qp_connection_info(&qp.local_info, &receiver_info);
+        validate_qp_connection_info(&qp.remote_info, &sender_info);
     }
 
     #[test]
@@ -1130,8 +1251,8 @@ mod test {
 
         // sender thread
         let sender_cm_handle = thread::spawn(move || {
-            let _remote_info = sender_cm
-                .connect(
+            sender_cm
+                .request_open(
                     SocketAddr::new("127.0.0.1".parse().unwrap(), receiver_cm_port),
                     &sender_info,
                     0,
@@ -1139,6 +1260,8 @@ mod test {
                     2,
                 )
                 .unwrap();
+            let event = next_event(&mut sender_cm);
+            assert!(matches!(event, CmEvent::Opened { .. }), "got {event:?}");
 
             sender_cm
         });
