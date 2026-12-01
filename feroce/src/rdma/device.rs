@@ -210,8 +210,6 @@ impl Device {
         }
     }
 
-    // Validate that the given (port, gid_index) refers to an active RoCEv2
-    // endpoint and return a localLink
     pub fn probe_link(
         &self,
         port_num: u8,
@@ -279,8 +277,7 @@ impl CompletionChannel {
         }
     }
 
-    // Block until a completion event is available on the channel.
-    // Returns a CqEvent guard, dropping it acks the event
+    // blocks; dropping the returned guard acks the event
     pub fn get_cq_event(&self) -> Result<CqEvent, FeroceError> {
         let mut cq: *mut ffi::ibv_cq = std::ptr::null_mut();
         let mut cq_ctx: *mut std::ffi::c_void = std::ptr::null_mut();
@@ -294,9 +291,7 @@ impl CompletionChannel {
         }
     }
 
-    // Wrapper around get_cq_event() with a timeout.
-    // Checks if data is available on the comp channel fd using poll(),
-    // then calls get_cq_event(), which is therefore non-blocking.
+    // poll() the channel fd first, so get_cq_event never blocks
     pub fn try_get_cq_event(&self, timeout_ms: i32) -> Result<Option<CqEvent>, FeroceError> {
         let fd = unsafe { (*self.channel).fd };
 
@@ -964,8 +959,6 @@ impl PreparedQueuePair {
         self.link
     }
 
-    // Transition the QP through RTR and RTS with the remote info,
-    // returning the connected QueuePair
     pub fn handshake(self, remote_info: &QpConnectionInfo) -> Result<QueuePair, FeroceError> {
         self.qp.modify_to_rtr(
             remote_info,
@@ -979,8 +972,7 @@ impl PreparedQueuePair {
     }
 }
 
-// NIC-registered memory region that owns the buffer it registered.
-// S is the backing storage (`Vec<u8>` for the CPU, a GPU buffer for the dmabuf)
+// S is the backing storage: Vec<u8> for the CPU, a GPU buffer for the dmabuf
 pub struct MemoryRegion<S> {
     mr: *mut ffi::ibv_mr,
     _pd: Arc<ProtectionDomain>,
@@ -1081,8 +1073,7 @@ impl<S> MemoryRegion<S> {
 
 impl<S> Drop for MemoryRegion<S> {
     fn drop(&mut self) {
-        // the NIC registration is always destroyed before
-        // storage frees the underlying memory.
+        // the registration must go before storage frees the memory
         let ret = unsafe { ffi::ibv_dereg_mr(self.mr) };
         if ret != 0 {
             error!("ibv_dereg_mr failed: errno={}", ret);
@@ -1090,9 +1081,6 @@ impl<S> Drop for MemoryRegion<S> {
     }
 }
 
-// Discover the first active RoCEv2 device on the host. Returns the device
-// name, an Arc<Device>, and the validated LocalLink (port + GID +
-// active MTU).
 pub fn find_roce_device() -> Option<(String, Arc<Device>, LocalLink)> {
     let devices = DeviceList::new().ok()?;
     for i in 0..devices.len() {
@@ -1424,8 +1412,7 @@ mod test {
 
         let mut pair = create_loopback_qp(&device, link, buf_size);
 
-        // WRITE with immediate generates a receive completion on the receiver,
-        // so we must post a recv WR first.
+        // WRITE with immediate completes on the receiver, so post a recv WR first
         let recv_lkey = pair.recv.mr.lkey();
         let mut recv_sg_list = make_sge_list(1, pair.recv.mr.storage_mut(), recv_lkey);
         let mut recv_wr = QueuePair::build_recv_wr(1, &mut recv_sg_list);
@@ -1575,9 +1562,7 @@ mod test {
             std::time::Duration::from_secs(2),
         );
 
-        // wait for event in send channel
-        // this should be blocking with a timeout...
-        // the returned guard acks the event when it drops at end of scope
+        // the returned guard acks the event when it drops
         let _cq_event = pair
             .send
             .channel

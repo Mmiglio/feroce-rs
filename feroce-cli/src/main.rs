@@ -99,8 +99,7 @@ struct ReceiverOpts {
     /// TUI log file, default feroce.log in the working directory
     #[arg(long, value_name = "PATH")]
     log_file: Option<PathBuf>,
-    /// Dump received payloads to <PATH> for debugging. With --num-streams > 1 each
-    /// stream writes to <stem>.NNN.<ext>
+    /// Dump received payloads to <PATH>; past one stream each writes <stem>.NNN.<ext>
     #[arg(long, value_name = "PATH")]
     dump_file: Option<PathBuf>,
     /// Write per-tick, per-stream throughput rows to <PATH> as CSV.

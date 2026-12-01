@@ -115,8 +115,7 @@ impl GpuDumpSink {
 #[cfg(feature = "gpu")]
 impl DumpSink for GpuDumpSink {
     fn record(&mut self, addr: *mut u8, byte_len: u32, imm_data: u32) -> Result<(), FeroceError> {
-        // CUDA contexts are thread-local. record() runs on the poller thread,
-        // which doesn't share the main thread's context stack
+        // CUDA contexts are thread-local, and record() runs on the poller thread
         if self.ctx.is_none() {
             self.ctx = Some(feroce::rdma::gpu::CudaContext::new(self.device)?);
         }

@@ -59,8 +59,7 @@ struct QpContext {
 
 const CLOSE_ACK_WAIT: Duration = Duration::from_millis(500);
 
-// Called once per monitoring tick with every live stream already sampled.
-// Returning `true` asks the event loop to shut down (e.g. 'q' or ctrl+c).
+// called per monitoring tick; returning true asks the event loop to shut down
 pub type Monitor = Box<dyn FnMut(&[GroupSample], Duration) -> bool>;
 
 // Called once per stream after its poller is joined.
@@ -206,11 +205,6 @@ where
             );
         }
 
-        // start signal: dummy for now, it can be external in the future
-        for qp_num in self.qps.keys() {
-            self.cm.start_qp(*qp_num)?;
-        }
-
         self.event_loop()
     }
 
@@ -281,9 +275,7 @@ where
                 let prepared =
                     setup_endpoint(&self.device, self.link, &self.cfg.rdma, &self.allocator)?;
 
-                // transition QP to RTS before replying to the peer. once
-                // set_local_info sends the ack the active side may start
-                // posting WRs against our QP.
+                // RTS before the ack: the peer may post WRs the moment it lands
                 let connected = connect_endpoint(prepared, &remote_info)?;
 
                 self.cm
