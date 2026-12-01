@@ -10,3 +10,6 @@ gpu = ["feroce/gpu"]
 [dependencies]
 feroce = { path = "../feroce" }
 log = "0.4.29"
+
+[lints]
+workspace = true

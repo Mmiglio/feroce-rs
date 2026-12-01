@@ -12,13 +12,12 @@ use crate::protocol::{
 
 use crate::FeroceError;
 
-// throttle re-ACKs for duplicate OpenQP requests. Helps to avoid req storms.
+// throttle re-ACKs, so a peer retrying OpenQp cannot cause a storm
 const REACK_INTERVAL: Duration = Duration::from_millis(100);
 
 // a peer cannot grow what a blocking wait sets aside
 const MAX_QUEUED: usize = 256;
 
-// OpenQp accepted, waiting for the application to create its QP
 struct Pending {
     remote_info: QpConnectionInfo,
     reply_addr: SocketAddr,
@@ -71,7 +70,7 @@ pub enum CmEvent {
     },
 }
 
-// the reply a blocking caller is waiting for; a peer answers by echoing our QPN and IP
+// a peer answers a request by echoing our QPN and IP in the remote fields
 struct Expect {
     request: RequestType,
     peer: IpAddr,
@@ -94,7 +93,6 @@ impl Expect {
     }
 }
 
-// what one datagram turned into
 enum Pumped {
     Reply(QpMessage),
     Event(CmEvent),
@@ -183,7 +181,6 @@ impl ConnectionManager {
             }
         };
 
-        // both ends closing at once: the peer's request is the agreement, no ack owed
         if let Some(expect) = want
             && expect.request == RequestType::CloseQp
             && request == RequestType::CloseQp
@@ -224,7 +221,6 @@ impl ConnectionManager {
         }
     }
 
-    // send, then set aside everything that is not the reply until one arrives
     fn request(
         &mut self,
         msg: &QpMessage,
@@ -323,7 +319,6 @@ impl ConnectionManager {
             from, remote_info.qp_num
         );
 
-        // a retransmission for a QP we already hold: re-ack it, rate limited
         let known = self.qps.values_mut().find(|qp| {
             qp.remote_info.qp_num == msg.loc_qpn && ipv4_from_gid(&qp.remote_info.gid) == msg.loc_ip
         });
@@ -515,7 +510,6 @@ impl ConnectionManager {
         Ok(())
     }
 
-    // Used by the active side to connect to a remote QP
     pub fn connect(
         &mut self,
         remote_addr: SocketAddr,
@@ -710,6 +704,7 @@ pub fn build_qp_message(
 }
 
 #[cfg(test)]
+#[allow(clippy::cognitive_complexity)]
 mod test {
     use super::*;
     use crate::protocol::*;

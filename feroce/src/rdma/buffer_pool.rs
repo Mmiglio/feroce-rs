@@ -4,7 +4,7 @@ use std::sync::Arc;
 use log::debug;
 
 use crate::FeroceError;
-use crate::rdma::{self, device::MemoryRegion, device::ProtectionDomain};
+use crate::rdma::{self, memory::MemoryRegion, memory::ProtectionDomain};
 
 pub trait BufferAllocator: Send + 'static {
     // Vec<u8> for CPU, a device buffer for GPU

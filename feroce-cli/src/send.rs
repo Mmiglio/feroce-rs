@@ -50,6 +50,59 @@ pub fn run(
     )
 }
 
+// the sge lists come back with the WRs because each WR points into its own
+type SendWrs = (Vec<Vec<rdma::ibv_sge>>, Vec<rdma::ibv_send_wr>);
+
+fn build_send_wrs<A: BufferAllocator>(buffer_pool: &BufferPool<A>) -> SendWrs {
+    let mut sge_list = Vec::<Vec<rdma::ibv_sge>>::new();
+    let mut send_wr_list = Vec::<rdma::ibv_send_wr>::new();
+
+    for idx in 0..buffer_pool.num_buf() {
+        let buf_handle = buffer_pool.get_handle(idx);
+        sge_list.push(vec![rdma::ibv_sge {
+            addr: buf_handle.addr as u64,
+            length: buf_handle.len as u32,
+            lkey: buf_handle.lkey,
+        }]);
+        send_wr_list.push(QueuePair::build_send_wr(
+            idx as u64,
+            &mut sge_list[idx],
+            rdma::qp::SendOp::Send,
+            true,
+        ));
+    }
+
+    (sge_list, send_wr_list)
+}
+
+// fill every buffer once and post it, so the wire is busy before the first completion
+fn post_initial_sends<A: BufferAllocator>(
+    qp: &QueuePair,
+    buffer_pool: &BufferPool<A>,
+    sge_list: &mut [Vec<rdma::ibv_sge>],
+    send_wr_list: &mut [rdma::ibv_send_wr],
+    num_msgs: u64,
+) -> Result<(Vec<usize>, u64), Box<dyn std::error::Error>> {
+    let mut free_bufs: Vec<usize> = (0..buffer_pool.num_buf()).collect();
+    let mut send_posted = 0_u64;
+
+    while !free_bufs.is_empty() && send_posted < num_msgs {
+        let idx = free_bufs.pop().expect("checked not empty");
+        let mut buf_handle = buffer_pool.get_handle(idx);
+        fill_buffer(send_posted, &mut buf_handle);
+        send_wr_list[idx] = QueuePair::build_send_wr(
+            idx as u64,
+            &mut sge_list[idx],
+            rdma::qp::SendOp::SendWithImm(send_posted as u32),
+            true,
+        );
+        qp.post_send(&mut send_wr_list[idx])?;
+        send_posted += 1;
+    }
+
+    Ok((free_bufs, send_posted))
+}
+
 fn poller_thread<A: BufferAllocator>(
     qp: Arc<QueuePair>,
     buffer_pool: BufferPool<A>,
@@ -64,52 +117,20 @@ fn poller_thread<A: BufferAllocator>(
     let mut total_bytes;
     let mut total_msgs;
 
-    // counter used as a pattern for the msg payload
-    let mut send_posted = 0_u64;
     let mut send_completed = 0_u64;
 
-    // start by pre-building and pre-posting send request
-    let mut sge_list = Vec::<Vec<rdma::ibv_sge>>::new();
-    let mut send_wr_list = Vec::<rdma::ibv_send_wr>::new();
-
-    for idx in 0..buffer_pool.num_buf() {
-        let buf_handle = buffer_pool.get_handle(idx);
-
-        // 1 sge for now
-        sge_list.push(vec![rdma::ibv_sge {
-            addr: buf_handle.addr as u64,
-            length: buf_handle.len as u32,
-            lkey: buf_handle.lkey,
-        }]);
-
-        send_wr_list.push(QueuePair::build_send_wr(
-            idx as u64,
-            &mut sge_list[idx],
-            rdma::device::SendOp::Send,
-            true,
-        ));
-    }
+    let (mut sge_list, mut send_wr_list) = build_send_wrs(&buffer_pool);
 
     // create all work completions
     let mut wc_list = vec![rdma::ibv_wc::default(); buffer_pool.num_buf()];
 
-    // keep track of free buffs (simulate channel)
-    let mut free_bufs: Vec<usize> = (0..buffer_pool.num_buf()).collect();
-
-    // initial post
-    while !free_bufs.is_empty() && send_posted < num_msgs {
-        let idx = free_bufs.pop().unwrap();
-        let mut buf_handle = buffer_pool.get_handle(idx);
-        fill_buffer(send_posted, &mut buf_handle);
-        send_wr_list[idx] = QueuePair::build_send_wr(
-            idx as u64,
-            &mut sge_list[idx],
-            rdma::device::SendOp::SendWithImm(send_posted as u32),
-            true,
-        );
-        qp.post_send(&mut send_wr_list[idx])?;
-        send_posted += 1;
-    }
+    let (mut free_bufs, mut send_posted) = post_initial_sends(
+        &qp,
+        &buffer_pool,
+        &mut sge_list,
+        &mut send_wr_list,
+        num_msgs,
+    )?;
 
     // request notification from completion channel for every event
     qp.send_cq().req_notify_cq(false)?;
@@ -165,7 +186,7 @@ fn poller_thread<A: BufferAllocator>(
             send_wr_list[idx] = QueuePair::build_send_wr(
                 idx as u64,
                 &mut sge_list[idx],
-                rdma::device::SendOp::SendWithImm(send_posted as u32),
+                rdma::qp::SendOp::SendWithImm(send_posted as u32),
                 true,
             );
             qp.post_send(&mut send_wr_list[idx])?;

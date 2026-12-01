@@ -8,7 +8,10 @@ use crate::{
     rdma::{self, ffi},
 };
 
+use super::cq::*;
 use super::device::*;
+use super::memory::*;
+use super::qp::*;
 
 pub struct LoopbackEndpoint {
     pub qp: QueuePair,

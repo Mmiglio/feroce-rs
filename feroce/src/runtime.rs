@@ -6,7 +6,9 @@ use crate::{
     rdma::{
         self,
         buffer_pool::{BufferAllocator, BufferPool},
-        device::{CompletionChannel, Device, LocalLink, PreparedQueuePair, QueuePair},
+        cq::CompletionChannel,
+        device::{Device, LocalLink},
+        qp::{PreparedQueuePair, QueuePair},
     },
 };
 

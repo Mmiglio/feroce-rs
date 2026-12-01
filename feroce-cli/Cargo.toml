@@ -18,3 +18,6 @@ feroce-runtime = { path = "../feroce-runtime" }
 log = "0.4.29"
 signal-hook = "0.4.3"
 ratatui = { version = "0.30", optional = true }
+
+[lints]
+workspace = true

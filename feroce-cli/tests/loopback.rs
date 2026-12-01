@@ -1,4 +1,5 @@
 #[cfg(feature = "rdma-test")]
+#[allow(clippy::too_many_lines)]
 mod rdma_tests {
     use feroce::rdma::device::find_roce_device;
     use std::net::UdpSocket;
