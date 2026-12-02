@@ -1,3 +1,8 @@
 [workspace]
 members = ["feroce", "feroce-cli", "feroce-runtime"]
 resolver = "2"
+
+[workspace.lints.clippy]
+too_many_lines = "deny"
+too_many_arguments = "deny"
+cognitive_complexity = "deny"

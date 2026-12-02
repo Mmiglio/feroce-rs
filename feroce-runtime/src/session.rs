@@ -11,8 +11,8 @@ use std::{
 
 use feroce::rdma::{self, buffer_pool::BufferAllocator, device::LocalLink};
 use feroce::{
-    CmEvent, ConnectedRdmaEndpoint, ConnectionManager, Device, FeroceError, QueuePair, RdmaConfig,
-    connect_endpoint, setup_endpoint,
+    CmEvent, ConnectedRdmaEndpoint, ConnectionManager, Device, FeroceError, PreparedRdmaEndpoint,
+    QueuePair, RdmaConfig, connect_endpoint, protocol::QpConnectionInfo, setup_endpoint,
 };
 use log::{error, info, warn};
 
@@ -57,10 +57,18 @@ struct QpContext {
     metrics: StreamMetrics,
 }
 
-const CLOSE_ACK_WAIT: Duration = Duration::from_millis(500);
+// an endpoint waiting for its peer to answer our OpenQp
+struct Opening<A: BufferAllocator> {
+    prepared: PreparedRdmaEndpoint<A>,
+    name: String,
+    stream_id: u32,
+}
 
-// Called once per monitoring tick with every live stream already sampled.
-// Returning `true` asks the event loop to shut down (e.g. 'q' or ctrl+c).
+const CLOSE_ACK_WAIT: Duration = Duration::from_millis(500);
+const OPEN_ACK_WAIT: Duration = Duration::from_secs(2);
+const OPEN_RETRIES: u8 = 2;
+
+// called per monitoring tick; returning true asks the event loop to shut down
 pub type Monitor = Box<dyn FnMut(&[GroupSample], Duration) -> bool>;
 
 // Called once per stream after its poller is joined.
@@ -112,6 +120,7 @@ where
 
     cm: ConnectionManager,
     qps: HashMap<u32, QpContext>,
+    opening: HashMap<u32, Opening<A>>,
 
     spawn_poller: F,
     shutdown: Arc<AtomicBool>,
@@ -153,6 +162,7 @@ where
             allocator,
             cm,
             qps: HashMap::new(),
+            opening: HashMap::new(),
             spawn_poller,
             shutdown,
             next_stream_id: 0,
@@ -161,7 +171,8 @@ where
         })
     }
 
-    // active side, connection setup
+    // active side: every OpenQp goes out before the loop starts, so a silent peer
+    // delays only its own stream and ctrl-c still lands
     pub fn connect_and_run(
         &mut self,
         streams: &[StreamSpec],
@@ -169,46 +180,27 @@ where
         for spec in streams {
             let prepared =
                 setup_endpoint(&self.device, self.link, &self.cfg.rdma, &self.allocator)?;
+            let local_qpn = prepared.local_info.qp_num;
 
-            // connection request to remote side (uses our local_info, no QP transition yet)
-            let remote_info = self.cm.connect(
+            self.cm.request_open(
                 spec.remote,
                 &prepared.local_info,
                 spec.remote_qpn,
-                Duration::from_secs(2),
-                2,
+                OPEN_ACK_WAIT,
+                OPEN_RETRIES,
             )?;
 
-            // RTR + RTS with the remote info
-            let connected = connect_endpoint(prepared, &remote_info)?;
-            // keep a reference, connected will be moved to the poller thread
-            let qp = Arc::clone(&connected.qp);
-
-            // spawn the poller thread using the closure
-            let metrics = StreamMetrics::new(
-                &spec.name,
-                self.next_stream_id,
-                qp.qp_num(),
-                remote_info.qp_num,
-                spec.remote.ip(),
-            );
-            let poller_handle =
-                (self.spawn_poller)(connected, self.next_stream_id, metrics.clone());
+            // the id is the stream's position in the map, never its ack's arrival order
+            let stream_id = self.next_stream_id;
             self.next_stream_id += 1;
-
-            self.qps.insert(
-                qp.qp_num(),
-                QpContext {
-                    qp,
-                    poller_handle,
-                    metrics,
+            self.opening.insert(
+                local_qpn,
+                Opening {
+                    prepared,
+                    name: spec.name.clone(),
+                    stream_id,
                 },
             );
-        }
-
-        // start signal: dummy for now, it can be external in the future
-        for qp_num in self.qps.keys() {
-            self.cm.start_qp(*qp_num)?;
         }
 
         self.event_loop()
@@ -242,8 +234,8 @@ where
                 break;
             }
 
-            // all QPS have been closed, terminate the event loop
-            if self.next_stream_id > 0 && self.qps.is_empty() {
+            // every QP opened and then closed again: the run is over
+            if self.next_stream_id > 0 && self.qps.is_empty() && self.opening.is_empty() {
                 break;
             }
 
@@ -277,43 +269,19 @@ where
                 peer_ip,
                 remote_qpn,
                 remote_info,
-            } => {
-                let prepared =
-                    setup_endpoint(&self.device, self.link, &self.cfg.rdma, &self.allocator)?;
-
-                // transition QP to RTS before replying to the peer. once
-                // set_local_info sends the ack the active side may start
-                // posting WRs against our QP.
-                let connected = connect_endpoint(prepared, &remote_info)?;
-
-                self.cm
-                    .set_local_info(peer_ip, remote_qpn, &connected.local_info)?;
-
-                let qp = Arc::clone(&connected.qp);
-
-                // spawn the poller thread
-                let name = format!("stream-{}", self.next_stream_id);
-                let metrics = StreamMetrics::new(
-                    &name,
-                    self.next_stream_id,
-                    qp.qp_num(),
-                    remote_qpn,
-                    peer_ip,
-                );
-                let poller_handle =
-                    (self.spawn_poller)(connected, self.next_stream_id, metrics.clone());
-                self.next_stream_id += 1;
-
-                self.qps.insert(
-                    qp.qp_num(),
-                    QpContext {
-                        qp,
-                        poller_handle,
-                        metrics,
-                    },
-                );
-
-                Ok(())
+            } => self.accept_stream(peer_ip, remote_qpn, &remote_info),
+            CmEvent::Opened {
+                peer_ip,
+                local_qpn,
+                remote_info,
+            } => self.open_stream(peer_ip, local_qpn, &remote_info),
+            CmEvent::OpenRefused { local_qpn, why } => {
+                let name = self
+                    .opening
+                    .remove(&local_qpn)
+                    .map(|open| open.name)
+                    .unwrap_or_else(|| format!("QP {local_qpn}"));
+                Err(Box::new(FeroceError::Protocol(format!("{name}: {why}"))))
             }
             CmEvent::CloseQp {
                 peer_ip: _,
@@ -340,6 +308,72 @@ where
                 Ok(())
             }
         }
+    }
+
+    // the peer dialled us: make the QP it asked for, then tell it our side
+    fn accept_stream(
+        &mut self,
+        peer_ip: IpAddr,
+        remote_qpn: u32,
+        remote_info: &QpConnectionInfo,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let prepared = setup_endpoint(&self.device, self.link, &self.cfg.rdma, &self.allocator)?;
+
+        // RTS before the ack: the peer may post WRs the moment it lands
+        let connected = connect_endpoint(prepared, remote_info)?;
+        self.cm
+            .set_local_info(peer_ip, remote_qpn, &connected.local_info)?;
+
+        let stream_id = self.next_stream_id;
+        self.next_stream_id += 1;
+        let name = format!("stream-{stream_id}");
+        self.start_stream(connected, stream_id, &name, remote_qpn, peer_ip);
+        Ok(())
+    }
+
+    // our own OpenQp was answered: the endpoint has been waiting since request_open
+    fn open_stream(
+        &mut self,
+        peer_ip: IpAddr,
+        local_qpn: u32,
+        remote_info: &QpConnectionInfo,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let Some(open) = self.opening.remove(&local_qpn) else {
+            return Err(Box::new(FeroceError::Protocol(format!(
+                "QP {local_qpn} was opened but nothing was waiting for it"
+            ))));
+        };
+        let connected = connect_endpoint(open.prepared, remote_info)?;
+        self.start_stream(
+            connected,
+            open.stream_id,
+            &open.name,
+            remote_info.qp_num,
+            peer_ip,
+        );
+        Ok(())
+    }
+
+    fn start_stream(
+        &mut self,
+        connected: ConnectedRdmaEndpoint<A>,
+        stream_id: u32,
+        name: &str,
+        remote_qpn: u32,
+        peer_ip: IpAddr,
+    ) {
+        // keep a reference, connected moves to the poller thread
+        let qp = Arc::clone(&connected.qp);
+        let metrics = StreamMetrics::new(name, stream_id, qp.qp_num(), remote_qpn, peer_ip);
+        let poller_handle = (self.spawn_poller)(connected, stream_id, metrics.clone());
+        self.qps.insert(
+            qp.qp_num(),
+            QpContext {
+                qp,
+                poller_handle,
+                metrics,
+            },
+        );
     }
 
     fn close_finished_streams(&mut self) -> Result<(), Box<dyn std::error::Error>> {

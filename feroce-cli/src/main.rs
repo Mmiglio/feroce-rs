@@ -99,8 +99,7 @@ struct ReceiverOpts {
     /// TUI log file, default feroce.log in the working directory
     #[arg(long, value_name = "PATH")]
     log_file: Option<PathBuf>,
-    /// Dump received payloads to <PATH> for debugging. With --num-streams > 1 each
-    /// stream writes to <stem>.NNN.<ext>
+    /// Dump received payloads to <PATH>; past one stream each writes <stem>.NNN.<ext>
     #[arg(long, value_name = "PATH")]
     dump_file: Option<PathBuf>,
     /// Write per-tick, per-stream throughput rows to <PATH> as CSV.
@@ -237,99 +236,104 @@ fn init_logging(
     Ok(None)
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let cli = Cli::parse();
+type Outcome = Result<(), Box<dyn std::error::Error>>;
 
-    match cli.command {
+fn check_dump_path(path: &std::path::Path) -> Outcome {
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    if let Some(p) = parent
+        && !p.is_dir()
+    {
+        return Err(format!(
+            "--dump-file parent directory does not exist: {}",
+            p.display()
+        )
+        .into());
+    }
+    if path.file_stem().is_none() {
+        return Err("--dump-file path must have a filename".into());
+    }
+    Ok(())
+}
+
+fn run_recv(cm_opts: CmOpts, rdma_opts: RdmaOpts, receiver_opts: ReceiverOpts) -> Outcome {
+    let log_buffer = init_logging(receiver_opts.tui, receiver_opts.log_file.as_deref())?;
+
+    if let Some(ref path) = receiver_opts.dump_file {
+        check_dump_path(path)?;
+    }
+    let stats_out = receiver_opts.stats_out.as_deref();
+
+    let Some(device) = receiver_opts.gpu else {
+        use crate::dump::CpuDumpFactory;
+        let dump = receiver_opts.dump_file.map(CpuDumpFactory::new);
+        recv::run(
+            &cm_opts,
+            &rdma_opts,
+            CpuAllocator,
+            dump,
+            receiver_opts.check_imm,
+            stats_out,
+            log_buffer,
+        )?;
+        return Ok(());
+    };
+
+    #[cfg(feature = "gpu")]
+    {
+        use crate::dump::GpuDumpFactory;
+        use feroce::rdma::gpu::GpuAllocator;
+
+        let allocator = GpuAllocator::new(device)?;
+        let dump = receiver_opts
+            .dump_file
+            .map(|path| GpuDumpFactory::new(path, rdma_opts.buf_size, device));
+        recv::run(
+            &cm_opts,
+            &rdma_opts,
+            allocator,
+            dump,
+            receiver_opts.check_imm,
+            stats_out,
+            log_buffer,
+        )?;
+        Ok(())
+    }
+    #[cfg(not(feature = "gpu"))]
+    Err(format!("--gpu {device} requires building with --features gpu").into())
+}
+
+fn run_send(cm_opts: CmOpts, rdma_opts: RdmaOpts, sender_opts: SenderOpts) -> Outcome {
+    let log_buffer = init_logging(sender_opts.tui, sender_opts.log_file.as_deref())?;
+    send::run(
+        &cm_opts,
+        &rdma_opts,
+        &sender_opts,
+        sender_opts.stats_out.as_deref(),
+        log_buffer,
+    )?;
+    Ok(())
+}
+
+fn run_ctrl(ctrl_opts: CtrlOpts, command: CtrlCommand) -> Outcome {
+    init_logging(false, None)?;
+    match command {
+        CtrlCommand::TxMeta(opts) => Ok(run_txmeta(&ctrl_opts, &opts)?),
+        CtrlCommand::CloseQp(opts) => Ok(run_close_qp(&ctrl_opts, &opts)?),
+    }
+}
+
+fn main() -> Outcome {
+    match Cli::parse().command {
         Commands::Recv {
             cm_opts,
             rdma_opts,
             receiver_opts,
-        } => {
-            let log_buffer = init_logging(receiver_opts.tui, receiver_opts.log_file.as_deref())?;
-
-            // validate dump dir
-            if let Some(ref path) = receiver_opts.dump_file {
-                let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
-                if let Some(p) = parent
-                    && !p.is_dir()
-                {
-                    return Err(format!(
-                        "--dump-file parent directory does not exist: {}",
-                        p.display()
-                    )
-                    .into());
-                }
-                if path.file_stem().is_none() {
-                    return Err("--dump-file path must have a filename".into());
-                }
-            }
-
-            let stats_out = receiver_opts.stats_out.as_deref();
-
-            // pick the selected allocator
-            if let Some(device) = receiver_opts.gpu {
-                #[cfg(feature = "gpu")]
-                {
-                    use crate::dump::GpuDumpFactory;
-                    use feroce::rdma::gpu::GpuAllocator;
-
-                    let allocator = GpuAllocator::new(device)?;
-                    let dump = receiver_opts
-                        .dump_file
-                        .map(|path| GpuDumpFactory::new(path, rdma_opts.buf_size, device));
-                    recv::run(
-                        &cm_opts,
-                        &rdma_opts,
-                        allocator,
-                        dump,
-                        receiver_opts.check_imm,
-                        stats_out,
-                        log_buffer,
-                    )?;
-                }
-                #[cfg(not(feature = "gpu"))]
-                {
-                    return Err(
-                        format!("--gpu {device} requires building with --features gpu").into(),
-                    );
-                }
-            } else {
-                use crate::dump::CpuDumpFactory;
-                let dump = receiver_opts.dump_file.map(CpuDumpFactory::new);
-                recv::run(
-                    &cm_opts,
-                    &rdma_opts,
-                    CpuAllocator,
-                    dump,
-                    receiver_opts.check_imm,
-                    stats_out,
-                    log_buffer,
-                )?;
-            }
-            Ok(())
-        }
+        } => run_recv(cm_opts, rdma_opts, receiver_opts),
         Commands::Send {
             cm_opts,
             rdma_opts,
             sender_opts,
-        } => {
-            let log_buffer = init_logging(sender_opts.tui, sender_opts.log_file.as_deref())?;
-            send::run(
-                &cm_opts,
-                &rdma_opts,
-                &sender_opts,
-                sender_opts.stats_out.as_deref(),
-                log_buffer,
-            )?;
-            Ok(())
-        }
-        Commands::Ctrl { ctrl_opts, command } => {
-            init_logging(false, None)?;
-            match command {
-                CtrlCommand::TxMeta(opts) => Ok(run_txmeta(&ctrl_opts, &opts)?),
-                CtrlCommand::CloseQp(opts) => Ok(run_close_qp(&ctrl_opts, &opts)?),
-            }
-        }
+        } => run_send(cm_opts, rdma_opts, sender_opts),
+        Commands::Ctrl { ctrl_opts, command } => run_ctrl(ctrl_opts, command),
     }
 }

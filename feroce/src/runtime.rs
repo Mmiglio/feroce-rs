@@ -6,7 +6,9 @@ use crate::{
     rdma::{
         self,
         buffer_pool::{BufferAllocator, BufferPool},
-        device::{CompletionChannel, Device, LocalLink, PreparedQueuePair, QueuePair},
+        cq::CompletionChannel,
+        device::{Device, LocalLink},
+        qp::{PreparedQueuePair, QueuePair},
     },
 };
 
@@ -15,8 +17,7 @@ pub struct RdmaConfig {
     pub buf_size: usize,
 }
 
-// QP state generic endpoint: Q is either PreparedQueuePair (post-INIT,
-// pre-handshake) or Arc<QueuePair> (post-handshake, ready for traffic).
+// Q is the prepared QP before the handshake, the connected one after
 pub struct RdmaEndpoint<A: BufferAllocator, Q> {
     pub qp: Q,
     pub comp_channel: Arc<CompletionChannel>,

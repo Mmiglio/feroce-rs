@@ -14,3 +14,6 @@ log = "0.4.29"
 
 [build-dependencies]
 bindgen = "0.72.1"
+
+[lints]
+workspace = true

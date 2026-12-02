@@ -1,4 +1,5 @@
 #[cfg(feature = "rdma-test")]
+#[allow(clippy::too_many_lines)]
 mod rdma_tests {
     use feroce::rdma::device::find_roce_device;
     use std::net::UdpSocket;
@@ -23,8 +24,7 @@ mod rdma_tests {
         run_loopback_roles(true, recv_extra, send_extra)
     }
 
-    // `send_active` picks which side dials. The passive side is started first, the
-    // active one gets --active plus the passive side's CM address
+    // the passive side is started first; the active one dials it
     fn run_loopback_roles(send_active: bool, recv_extra: &[&str], send_extra: &[&str]) -> Output {
         let bin = env!("CARGO_BIN_EXE_feroce-cli");
 
@@ -111,8 +111,6 @@ mod rdma_tests {
         );
     }
 
-    // Returns the --dump-file base path and the `<stem>.000.bin` the receiver
-    // actually writes for stream 0, clearing any leftover from a previous run.
     fn dump_paths(tag: &str) -> (PathBuf, PathBuf) {
         let base = std::env::temp_dir().join(format!("feroce-{}-{}.bin", tag, std::process::id()));
         let stream_path = base.with_file_name(format!(
@@ -200,9 +198,7 @@ mod rdma_tests {
         assert_dump(&dump_path, &receiver);
     }
 
-    // Two streams, plus the counters --check-imm registers on the stream's metric
-    // group from the app side. They must reach the summary without the runtime
-    // knowing about them.
+    // --check-imm's counters are registered by the app, not by the runtime
     #[test]
     fn loopback_multi_stream_with_imm_check() {
         let streams = [
@@ -219,8 +215,7 @@ mod rdma_tests {
             &[&streams[..], &["--num-msgs", NUM_MSGS]].concat(),
         );
 
-        // Per-tick rows look the same, so take the line from each summary block
-        // instead of grepping the whole output.
+        // per-tick rows look the same, so take the line from each summary block
         let stdout = String::from_utf8_lossy(&receiver.stdout);
         let summaries: Vec<&str> = stdout
             .split("[Done] Summary:")

@@ -6,7 +6,7 @@ use crate::FeroceError;
 use crate::rdma::{
     self,
     buffer_pool::BufferAllocator,
-    device::{MemoryRegion, ProtectionDomain},
+    memory::{MemoryRegion, ProtectionDomain},
 };
 
 // Cuda types
@@ -212,6 +212,8 @@ impl BufferAllocator for GpuAllocator {
 
 #[cfg(test)]
 #[cfg(feature = "gpu")]
+// a test's length is its setup
+#[allow(clippy::too_many_lines)]
 mod test {
     use std::sync::Arc;
 
@@ -360,8 +362,7 @@ mod test {
             1
         ];
 
-        let mut send_wr =
-            QueuePair::build_send_wr(0, &mut sge_send, rdma::device::SendOp::Send, true);
+        let mut send_wr = QueuePair::build_send_wr(0, &mut sge_send, rdma::qp::SendOp::Send, true);
         qp_send.post_send(&mut send_wr).expect("post_send");
 
         // Poll the CQs

@@ -4,7 +4,7 @@ use std::sync::Arc;
 use log::debug;
 
 use crate::FeroceError;
-use crate::rdma::{self, device::MemoryRegion, device::ProtectionDomain};
+use crate::rdma::{self, memory::MemoryRegion, memory::ProtectionDomain};
 
 pub trait BufferAllocator: Send + 'static {
     // Vec<u8> for CPU, a device buffer for GPU
@@ -45,9 +45,7 @@ pub struct BufferHandle {
     pub written_bytes: usize,
 }
 
-// Needed to move handle between channels.
-// It is actually safe because the pointer targets pinned registered memory (mr)
-// and only one thread holds the handle at a time
+// the pointer targets pinned registered memory, and only one thread holds the handle
 unsafe impl Send for BufferHandle {}
 
 pub struct BufferPool<A: BufferAllocator> {

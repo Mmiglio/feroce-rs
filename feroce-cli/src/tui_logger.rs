@@ -62,8 +62,7 @@ pub fn init(
 
     let log_buffer = Arc::new(Mutex::new(VecDeque::new()));
 
-    // create the logger, which we will then leak as log::set_logger requires it
-    // to live for the entire execution
+    // leaked below, because log::set_logger wants 'static
     let logger = TuiLogger {
         buffer: Arc::clone(&log_buffer),
         file: Mutex::new(log_file),

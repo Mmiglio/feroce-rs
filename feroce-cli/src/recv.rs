@@ -70,6 +70,31 @@ struct ImmCounters {
     missing: Arc<Metric>,
 }
 
+// the sge lists come back with the WRs because each WR points into its own
+type RecvWrs = (Vec<Vec<rdma::ibv_sge>>, Vec<rdma::ibv_recv_wr>);
+
+// one recv WR per buffer, all posted before the first completion can arrive
+fn post_all_receives<A: BufferAllocator>(
+    qp: &QueuePair,
+    buffer_pool: &BufferPool<A>,
+) -> Result<RecvWrs, Box<dyn std::error::Error>> {
+    let mut sge_list = Vec::<Vec<rdma::ibv_sge>>::new();
+    let mut recv_wr_list = Vec::<rdma::ibv_recv_wr>::new();
+
+    for idx in 0..buffer_pool.num_buf() {
+        let buf_handle = buffer_pool.get_handle(idx);
+        sge_list.push(vec![rdma::ibv_sge {
+            addr: buf_handle.addr as u64,
+            length: buf_handle.len as u32,
+            lkey: buf_handle.lkey,
+        }]);
+        recv_wr_list.push(QueuePair::build_recv_wr(idx as u64, &mut sge_list[idx]));
+        qp.post_recv(&mut recv_wr_list[idx])?;
+    }
+
+    Ok((sge_list, recv_wr_list))
+}
+
 fn poller_thread<A: BufferAllocator, D: DumpSink>(
     qp: Arc<QueuePair>,
     buffer_pool: BufferPool<A>,
@@ -86,24 +111,8 @@ fn poller_thread<A: BufferAllocator, D: DumpSink>(
     // immediate sequence check
     let mut expected_imm = None;
 
-    // start by pre-building and pre-posting recv request
-    let mut sge_list = Vec::<Vec<rdma::ibv_sge>>::new();
-    let mut recv_wr_list = Vec::<rdma::ibv_recv_wr>::new();
-
-    // build wr_list and prepiost all buffers
-    for idx in 0..buffer_pool.num_buf() {
-        let buf_handle = buffer_pool.get_handle(idx);
-        // 1 sge for now
-        sge_list.push(vec![rdma::ibv_sge {
-            addr: buf_handle.addr as u64,
-            length: buf_handle.len as u32,
-            lkey: buf_handle.lkey,
-        }]);
-
-        recv_wr_list.push(QueuePair::build_recv_wr(idx as u64, &mut sge_list[idx]));
-
-        qp.post_recv(&mut recv_wr_list[idx])?;
-    }
+    // _sge_list must outlive the WRs: each holds a raw pointer into it
+    let (_sge_list, mut recv_wr_list) = post_all_receives(&qp, &buffer_pool)?;
 
     // create all work completions
     let mut wc_list = vec![rdma::ibv_wc::default(); buffer_pool.num_buf()];
@@ -175,7 +184,13 @@ fn poller_thread<A: BufferAllocator, D: DumpSink>(
         metrics.bytes.add(total_bytes);
     }
 
-    if let Some(imm) = &imm {
+    log_imm_summary(stream_id, imm.as_ref());
+
+    Ok(())
+}
+
+fn log_imm_summary(stream_id: u32, imm: Option<&ImmCounters>) {
+    if let Some(imm) = imm {
         info!(
             "stream {}: {} imm gaps, {} messages without imm",
             stream_id,
@@ -183,8 +198,6 @@ fn poller_thread<A: BufferAllocator, D: DumpSink>(
             imm.missing.value()
         );
     }
-
-    Ok(())
 }
 
 fn check_imm_seq(expected: &mut Option<u32>, imm: u32) -> Option<i32> {

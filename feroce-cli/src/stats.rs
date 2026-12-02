@@ -55,7 +55,6 @@ pub fn print_summary(m: &StreamMetrics) {
     print_sample(&m.group.sample_total());
 }
 
-// per-tick csv sink
 // shortcut: columns fixed by the first tick, use a long format if streams ever register late
 pub struct StatsCsvWriter {
     writer: BufWriter<File>,
